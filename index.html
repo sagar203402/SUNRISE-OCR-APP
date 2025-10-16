@@ -1,0 +1,225 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Quick OCR — Upload or Scan & Copy</title>
+  <style>
+    body { font-family: system-ui, -apple-system, "Segoe UI", Roboto, "Noto Sans", "Helvetica Neue", Arial; padding: 18px; max-width:900px; margin:auto; color:#111; }
+    h1 { margin-top:0; font-size:1.4rem; }
+    .controls { display:flex; gap:8px; flex-wrap:wrap; margin-bottom:12px; }
+    button, select, input[type="file"] { padding:8px 10px; border-radius:8px; border:1px solid #ddd; background:white; cursor:pointer; }
+    #video { max-width:100%; border-radius:8px; box-shadow:0 4px 12px rgba(0,0,0,0.06); }
+    #canvas { display:none; }
+    #result { width:100%; min-height:160px; border-radius:8px; border:1px solid #ddd; padding:12px; box-sizing:border-box; white-space:pre-wrap; }
+    .progress { margin-top:8px; height:12px; background:#eee; border-radius:999px; overflow:hidden; }
+    .progress > i { display:block; height:100%; width:0%; background:linear-gradient(90deg,#ffd54f,#ffb74d); transition:width .2s ease; }
+    .small { font-size:0.85rem; color:#555; }
+    .row { display:flex; gap:8px; align-items:center; margin-top:8px; flex-wrap:wrap; }
+  </style>
+</head>
+<body>
+  <h1>Quick OCR — Scan / Upload → Extract text → Copy</h1>
+  <div class="small">Upload an image or use your camera. Supports English and Kannada (kan). Accuracy depends on image quality.</div>
+
+  <div class="controls">
+    <input id="fileInput" type="file" accept="image/*,application/pdf" />
+    <button id="startCamera">Use Camera</button>
+    <button id="capture" disabled>Capture</button>
+
+    <select id="lang">
+      <option value="eng" selected>English (eng)</option>
+      <option value="kan">Kannada (kan)</option>
+      <option value="eng+kan">English + Kannada</option>
+    </select>
+
+    <button id="recognize" disabled>Extract Text</button>
+    <button id="clear">Clear</button>
+  </div>
+
+  <video id="video" playsinline autoplay style="display:none;" width="640" height="480"></video>
+  <canvas id="canvas"></canvas>
+
+  <div class="row">
+    <div style="flex:1">
+      <div class="progress" aria-hidden="true"><i id="bar"></i></div>
+      <div id="status" class="small">Idle</div>
+    </div>
+    <div>
+      <button id="copyBtn" disabled>Copy Text</button>
+    </div>
+  </div>
+
+  <h3>Extracted text</h3>
+  <div id="result" contenteditable="true" aria-label="Extracted text (editable)"></div>
+
+  <!-- Tesseract.js CDN -->
+  <script src="https://cdn.jsdelivr.net/npm/tesseract.js@4.1.2/dist/tesseract.min.js"></script>
+  <script>
+    const fileInput = document.getElementById('fileInput');
+    const startCamera = document.getElementById('startCamera');
+    const captureBtn = document.getElementById('capture');
+    const recognizeBtn = document.getElementById('recognize');
+    const clearBtn = document.getElementById('clear');
+    const video = document.getElementById('video');
+    const canvas = document.getElementById('canvas');
+    const status = document.getElementById('status');
+    const bar = document.getElementById('bar');
+    const result = document.getElementById('result');
+    const copyBtn = document.getElementById('copyBtn');
+    const langSelect = document.getElementById('lang');
+
+    let currentBlobURL = null;
+    let stream = null;
+    let imageForOCR = null; // HTMLImageElement or canvas image
+
+    function setStatus(text) { status.textContent = text; }
+    function setProgress(p) { bar.style.width = (p*100) + '%'; }
+
+    fileInput.addEventListener('change', async (ev) => {
+      stopCamera();
+      const f = ev.target.files && ev.target.files[0];
+      if (!f) return;
+      // If it's a PDF, try to warn (client-side PDF->image needed)
+      if (f.type === 'application/pdf') {
+        alert('PDF selected. This demo only supports images. For PDFs, convert pages to images (or use server/cloud OCR).');
+        return;
+      }
+      const url = URL.createObjectURL(f);
+      loadImageForOCR(url);
+      recognizeBtn.disabled = false;
+      setStatus('Image loaded. Click Extract Text.');
+    });
+
+    startCamera.addEventListener('click', async () => {
+      try {
+        stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'environment' }, audio: false });
+        video.srcObject = stream;
+        video.style.display = 'block';
+        captureBtn.disabled = false;
+        recognizeBtn.disabled = true;
+        setStatus('Camera active. Position document and press Capture.');
+      } catch (err) {
+        alert('Camera access failed:\n' + err.message);
+      }
+    });
+
+    captureBtn.addEventListener('click', () => {
+      if (!stream) return;
+      canvas.width = video.videoWidth;
+      canvas.height = video.videoHeight;
+      const ctx = canvas.getContext('2d');
+      ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+      const dataURL = canvas.toDataURL('image/jpeg', 0.9);
+      loadImageForOCR(dataURL);
+      recognizeBtn.disabled = false;
+      setStatus('Captured frame. Click Extract Text.');
+    });
+
+    function stopCamera() {
+      if (stream) {
+        stream.getTracks().forEach(t => t.stop());
+        stream = null;
+      }
+      video.style.display = 'none';
+      captureBtn.disabled = true;
+    }
+
+    function loadImageForOCR(src) {
+      // create an Image so Tesseract can read it
+      const img = new Image();
+      img.crossOrigin = "anonymous";
+      img.onload = () => {
+        imageForOCR = img;
+        // show a small preview in canvas (optional)
+        canvas.width = img.width;
+        canvas.height = img.height;
+        const ctx = canvas.getContext('2d');
+        ctx.drawImage(img, 0, 0);
+        setStatus('Ready to extract text.');
+      };
+      img.onerror = () => setStatus('Failed to load image for OCR.');
+      img.src = src;
+      // free previous blob url if any
+      if (currentBlobURL) { URL.revokeObjectURL(currentBlobURL); currentBlobURL = null; }
+    }
+
+    recognizeBtn.addEventListener('click', async () => {
+      if (!imageForOCR) { alert('No image loaded.'); return; }
+      recognizeBtn.disabled = true;
+      copyBtn.disabled = true;
+      setProgress(0);
+      setStatus('Initializing OCR...');
+      result.textContent = '';
+      const selectedLang = langSelect.value || 'eng';
+
+      // Tesseract worker (uses web worker)
+      const worker = Tesseract.createWorker({
+        logger: m => {
+          if (m.status && m.status.includes('recognizing text')) { setStatus(m.status + ' — ' + Math.round(m.progress*100) + '%'); }
+          if (m.progress) setProgress(m.progress);
+        }
+      });
+
+      try {
+        await worker.load();
+        await worker.loadLanguage(selectedLang);
+        await worker.initialize(selectedLang);
+        setStatus('Recognizing...');
+        // If the image is a big photo, downscale a bit for speed (optional)
+        // Render to a temporary canvas to pass to Tesseract
+        const tmp = document.createElement('canvas');
+        const scale = Math.min(1600 / imageForOCR.width, 1); // downscale if too large
+        tmp.width = Math.round(imageForOCR.width * scale);
+        tmp.height = Math.round(imageForOCR.height * scale);
+        tmp.getContext('2d').drawImage(imageForOCR, 0, 0, tmp.width, tmp.height);
+
+        const { data: { text } } = await worker.recognize(tmp);
+        result.textContent = text.trim();
+        setStatus('Done — text extracted.');
+        copyBtn.disabled = false;
+      } catch (err) {
+        console.error(err);
+        setStatus('OCR failed: ' + err.message);
+        alert('OCR error: ' + err.message);
+      } finally {
+        await worker.terminate();
+        setProgress(1);
+        recognizeBtn.disabled = false;
+      }
+    });
+
+    copyBtn.addEventListener('click', async () => {
+      const txt = result.textContent || result.innerText || '';
+      if (!txt) return alert('No text to copy.');
+      try {
+        await navigator.clipboard.writeText(txt);
+        setStatus('Copied to clipboard ✓');
+      } catch (err) {
+        // fallback
+        const ta = document.createElement('textarea');
+        ta.value = txt;
+        document.body.appendChild(ta);
+        ta.select();
+        document.execCommand('copy');
+        ta.remove();
+        setStatus('Copied (fallback).');
+      }
+    });
+
+    clearBtn.addEventListener('click', () => {
+      result.textContent = '';
+      fileInput.value = '';
+      imageForOCR = null;
+      setStatus('Cleared.');
+      setProgress(0);
+      stopCamera();
+      copyBtn.disabled = true;
+      recognizeBtn.disabled = true;
+    });
+
+    // cleanup when leaving page
+    window.addEventListener('beforeunload', stopCamera);
+  </script>
+</body>
+</html>
